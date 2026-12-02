@@ -9,6 +9,7 @@ import sys
 
 from . import files, recovery
 from .execution import worker
+from .execution.entrusted import ACTIONS as WORKER_ACTIONS
 from .gateway import ACTIONS, LOCAL_ACTIONS, Gateway
 from .network import service, trust
 from .store import Database
@@ -46,7 +47,7 @@ def parser():
     credentials(server)
     call = modes.add_parser("call")
     credentials(call)
-    call.add_argument("action", choices=sorted(ACTIONS))
+    call.add_argument("action", choices=sorted(ACTIONS | WORKER_ACTIONS))
     call.add_argument("reference")
     call.add_argument("body", type=Path)
     with_output(call)

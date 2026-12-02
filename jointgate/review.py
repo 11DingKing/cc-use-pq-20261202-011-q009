@@ -33,13 +33,18 @@ def remaining(db, events):
                 yield authorities.issue(table, subject, "missing_record")
         if "request-committed" in facts:
             peer, reference = subject.split("/", 1)
-            if not db.execute("SELECT 1 FROM idempotence WHERE peer=? AND reference=?", (peer, reference)).fetchone():
+            if db.execute("SELECT 1 FROM workers WHERE code=?", (peer,)).fetchone():
+                if not db.execute("SELECT 1 FROM worker_idempotence WHERE worker=? AND reference=?",
+                                  (peer, reference)).fetchone():
+                    yield authorities.issue("worker_reference", subject, "missing_record")
+            elif not db.execute("SELECT 1 FROM idempotence WHERE peer=? AND reference=?", (peer, reference)).fetchone():
                 yield authorities.issue("reference", subject, "missing_record")
 
 
 def complete_review(db, events, journal):
     checks = {
         "registry": authorities.registrations(db, events),
+        "workers": authorities.worker_registry(db, events),
         "calendar": authorities.windows(db, events),
         "renewal": authorities.replacements(db, events),
         "approvals": authorities.grants(db, events),
@@ -47,6 +52,7 @@ def complete_review(db, events, journal):
         "operations": operations.jobs(db, events),
         "alerts": operations.alerts(db, events),
         "requests": operations.references(db, events),
+        "worker_requests": operations.worker_references(db, events),
         "coverage": remaining(db, events),
     }
     for label, stream in checks.items():
@@ -70,6 +76,8 @@ def inspect(db, journal):
             if len(details) == MAX_REPORT:
                 break
     counts = {table: db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
-              for table in ("orgs", "peers", "replacements", "benches", "slots", "requests", "tickets", "jobs", "attempts", "alerts")}
+              for table in ("orgs", "peers", "replacements", "benches", "workers", "worker_benches",
+                            "slots", "requests", "tickets", "jobs", "attempts", "alerts",
+                            "idempotence", "worker_idempotence")}
     return {"ok": sqlite_ok and references and history["ok"] and not details,
             "sqlite": sqlite_ok, "references": references, "history": history, "findings": details, "counts": counts}

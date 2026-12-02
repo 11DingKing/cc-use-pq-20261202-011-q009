@@ -49,6 +49,9 @@ def replay(row, parts, attempts):
                 if facts["reason"] == "claim_expired":
                     if latest["until"] > now:
                         return "recovery_time"
+                elif facts["reason"] == "worker_revoked":
+                    if item["actor"] != "operator":
+                        return "recovery_authority"
                 elif facts["reason"] != "worker_yield" or item["actor"] != latest["worker"] or latest["until"] <= now:
                     return "recovery_authority"
             if target == "expired":
@@ -86,7 +89,8 @@ def jobs(db, events):
     holding, totals = {}, {}
     for row in db.execute(
         """SELECT j.*,t.issued,t.until,t.peer AS ticket_peer,t.grant_code AS ticket_grant,
-                  r.quota,r.limits,r.operation AS grant_operation,s.bench AS grant_bench,b.parallel,b.adapter
+                  r.quota,r.limits,r.operation AS grant_operation,s.bench AS grant_bench,
+                  b.parallel,b.adapter,b.org AS bench_org
            FROM jobs j JOIN tickets t ON j.ticket=t.nonce JOIN requests r ON r.code=j.grant_code
            JOIN slots s ON s.code=r.slot JOIN benches b ON b.code=j.bench ORDER BY j.number"""
     ):
@@ -109,6 +113,13 @@ def jobs(db, events):
         attempts = {attempt["generation"]: attempt for attempt in db.execute(
             "SELECT * FROM attempts WHERE job=? ORDER BY generation", (row["number"],)
         )}
+        for attempt in attempts.values():
+            holder = db.execute("SELECT code,org FROM workers WHERE code=?",
+                                (attempt["worker"],)).fetchone()
+            if holder is None:
+                continue  # 未登记的同机工作器名沿用本机运维通道
+            if holder["org"] != row["bench_org"]:
+                yield issue("job", label, "holder_scope")
         error = replay(row, parts, attempts)
         if error:
             yield issue("job", label, error)
@@ -158,3 +169,15 @@ def references(db, events):
             cached["facts"]["incoming"], cached["facts"]["result_hash"]
         ) != (row["incoming"], digest(json_value(row["result"]))):
             yield issue("reference", subject, "replay_binding")
+
+
+def worker_references(db, events):
+    for row in db.execute("SELECT * FROM worker_idempotence ORDER BY worker,reference"):
+        subject = row["worker"] + "/" + row["reference"]
+        cached = exactly(events.get(subject, {}), "request-committed", row["worker"])
+        if not cached or cached["at"] != row["submitted"] or (
+            cached["facts"]["incoming"], cached["facts"]["result_hash"]
+        ) != (row["incoming"], digest(json_value(row["result"]))):
+            yield issue("worker_reference", subject, "replay_binding")
+        if not db.execute("SELECT 1 FROM workers WHERE code=?", (row["worker"],)).fetchone():
+            yield issue("worker_reference", subject, "worker")

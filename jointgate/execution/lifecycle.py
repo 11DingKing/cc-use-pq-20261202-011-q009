@@ -2,7 +2,7 @@
 
 import secrets
 
-from ..control import approvals, limits
+from ..control import approvals, limits, workers
 from ..values import digest, hexadecimal, ident, integer, json_bytes, json_value, object_value, refuse
 from . import models
 
@@ -70,17 +70,37 @@ def reap(db, now, journal):
     return stats
 
 
-def claim(db, now, raw, journal):
-    object_value(raw, ("worker",), ("bench",))
-    worker = ident(raw["worker"], "工作器")
-    filters, args = ["j.state='reserved'","j.deadline>?"], [now]
-    if "bench" in raw:
-        filters.append("j.bench=?")
-        args.append(ident(raw["bench"], "联调台"))
-    target = db.execute(
+def select_job(db, now, benches):
+    filters, args = ["j.state='reserved'", "j.deadline>?"], [now]
+    if benches is not None:
+        if not benches:
+            return None
+        marks = ",".join("?" for _ in benches)
+        filters.append(f"j.bench IN ({marks})")
+        args.extend(benches)
+    return db.execute(
         f"""SELECT j.*,b.adapter FROM jobs j JOIN benches b ON b.code=j.bench
             WHERE {' AND '.join(filters)} ORDER BY j.submitted,j.number LIMIT 1""", args,
     ).fetchone()
+
+
+def claim(db, now, raw, journal, identity=None, benches=None):
+    """identity/benches 给定时为受托工作器网络通道，否则为同机运维账户通道。"""
+    if identity is None:
+        object_value(raw, ("worker",), ("bench",))
+        worker = ident(raw["worker"], "工作器")
+        registered = db.execute("SELECT * FROM workers WHERE code=?", (worker,)).fetchone()
+        if registered is not None:
+            if registered["kind"] != "local":
+                refuse("role", "受托工作器只能凭自己的双向 TLS 证书在网络上办理")
+            if not registered["active"]:
+                refuse("identity", "工作器已被撤权")
+            benches = workers.scope_benches(db, worker)
+        elif "bench" in raw:
+            benches = [ident(raw["bench"], "联调台")]
+    else:
+        worker = identity
+    target = select_job(db, now, benches)
     if target is None:
         return {"claim": None}
     grant = approvals.request(db, target["grant_code"])
@@ -105,26 +125,29 @@ def claim(db, now, raw, journal):
                       "operation": target["operation"], "args": args}}
 
 
-def owned_fence(db, now, raw):
+def owned_fence(db, now, raw, identity=None):
+    worker = ident(raw["worker"]) if identity is None else identity
     slot = row(db, raw["job"])
     if (slot["state"] != "working" or slot["attempts"] != integer(raw["generation"], "工作代次", 1)
-            or slot["worker"] != ident(raw["worker"]) or slot["fence"] != digest(hexadecimal(raw["fence"]))
+            or slot["worker"] != worker or slot["fence"] != digest(hexadecimal(raw["fence"]))
             or now >= slot["claim_until"]):
         refuse("claim_stale", "执行接力已结束或转交，原工作结果不能提交")
     return slot
 
 
-def release_claim(db, now, raw, journal):
-    object_value(raw, ("job", "generation", "worker", "fence"))
-    slot = owned_fence(db, now, raw)
+def release_claim(db, now, raw, journal, identity=None):
+    object_value(raw, ("job", "generation", "fence") if identity is not None else
+                 ("job", "generation", "worker", "fence"))
+    slot = owned_fence(db, now, raw, identity)
     state = "reserved" if slot["attempts"] < MAX_ATTEMPTS else "failed"
     transition(db, journal, now, slot, state, "worker_yield", slot["worker"])
     return {"job": slot["number"], "state": state, "generation": slot["attempts"]}
 
 
-def complete(db, now, raw, journal):
-    object_value(raw, ("job", "generation", "worker", "fence", "result"))
-    slot = owned_fence(db, now, raw)
+def complete(db, now, raw, journal, identity=None):
+    object_value(raw, ("job", "generation", "fence", "result") if identity is not None else
+                 ("job", "generation", "worker", "fence", "result"))
+    slot = owned_fence(db, now, raw, identity)
     grant = approvals.request(db, slot["grant_code"])
     if denied(grant, slot, now):
         refuse("claim_stale", "原授权在结果提交前停止")

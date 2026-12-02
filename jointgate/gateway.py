@@ -3,8 +3,8 @@
 import time
 
 from . import ledger, monitor, review
-from .control import approvals, calendar, directory, intake, renewal, tickets
-from .execution import broker, lifecycle, oversight, receipt
+from .control import approvals, calendar, directory, intake, renewal, tickets, workers
+from .execution import broker, entrusted, lifecycle, oversight, receipt
 from .network import frames
 from .store import business_time, savepoint
 from .values import Refusal, digest, json_bytes, json_value, object_value, refuse
@@ -20,9 +20,12 @@ MUTATE = {
     "issue-ticket": tickets.issue, "reserve-job": broker.admission, "cancel-job": lifecycle.abort,
     "assign-alert": oversight.assign, "resolve-alert": oversight.resolve,
 }
+WORKER_ACTIONS = entrusted.ACTIONS
 ACTIONS = LOOKUP | MUTATE
-LOCAL_READ = frozenset({"events", "statement", "verify-statement", "inspect", "console", "trace-job", "verify-receipt", "clients", "credential-history"})
-LOCAL_ACTIONS = LOCAL_READ | frozenset(directory.ACTIONS) | {"sweep", "claim", "complete", "release-claim", "replace-peer"}
+LOCAL_READ = frozenset({"events", "statement", "verify-statement", "inspect", "console", "trace-job", "verify-receipt", "clients", "credential-history", "worker-list"})
+LOCAL_ACTIONS = LOCAL_READ | frozenset(directory.ACTIONS) | frozenset(workers.ACTIONS) | {
+    "sweep", "claim", "complete", "release-claim", "replace-peer",
+}
 
 
 class Gateway:
@@ -30,7 +33,9 @@ class Gateway:
         self.db, self.journal, self.clock = db, ledger.Journal(journal_key), clock
 
     def find_result(self, db, peer, raw):
-        found = db.execute("SELECT * FROM idempotence WHERE peer=? AND reference=?",
+        table = "worker_idempotence" if getattr(peer, "kind", None) == "entrusted" else "idempotence"
+        column = "worker" if table == "worker_idempotence" else "peer"
+        found = db.execute(f"SELECT * FROM {table} WHERE {column}=? AND reference=?",
                            (peer.code, raw["reference"])).fetchone()
         signature = digest({"action": raw["action"], "body": raw["body"]})
         if found and found["incoming"] != signature:
@@ -39,17 +44,28 @@ class Gateway:
 
     def business(self, db, peer, at, raw):
         action = raw["action"]
-        operation = ACTIONS.get(action)
-        if operation is None:
-            refuse("action", "联调网关未提供该动作")
+        if getattr(peer, "kind", None) == "entrusted":
+            operation = WORKER_ACTIONS.get(action)
+            if operation is None:
+                refuse("role", "受托工作器只能办理登记范围内的领取与提交")
+        else:
+            operation = ACTIONS.get(action)
+            if operation is None:
+                refuse("action", "联调网关未提供该动作")
+            if action in WORKER_ACTIONS:
+                refuse("role", "工作器通道只接受受托工作器证书")
         if action in LOOKUP:
             return operation(db, peer, at, raw["body"], self.journal)
         incoming, found = self.find_result(db, peer, raw)
         if found:
             return json_value(found["result"])
         result = operation(db, peer, at, raw["body"], self.journal)
-        db.execute("INSERT INTO idempotence VALUES(?,?,?,?,?)",
-                   (peer.code, raw["reference"], incoming, json_bytes(result), at))
+        if getattr(peer, "kind", None) == "entrusted":
+            db.execute("INSERT INTO worker_idempotence VALUES(?,?,?,?,?)",
+                       (peer.code, raw["reference"], incoming, json_bytes(result), at))
+        else:
+            db.execute("INSERT INTO idempotence VALUES(?,?,?,?,?)",
+                       (peer.code, raw["reference"], incoming, json_bytes(result), at))
         self.journal.record(db, at, peer.code, "request-committed", peer.code + "/" + raw["reference"],
                             {"action": action, "incoming": incoming, "result_hash": digest(result)})
         if action in {"cancel-window", "stop-grant"}:
@@ -60,9 +76,13 @@ class Gateway:
         value = frames.request(raw)
         error = None
         with self.db.transaction(write=True) as db:
-            peer = directory.registered(db, fingerprint)
             at = business_time(db, self.clock(), update=True)
             lifecycle.reap(db, at, self.journal)
+            try:
+                with savepoint(db):
+                    peer = entrusted.authenticate(db, fingerprint)
+            except Refusal:
+                peer = directory.registered(db, fingerprint)
             try:
                 with savepoint(db):
                     result = self.business(db, peer, at, value)
@@ -96,6 +116,10 @@ class Gateway:
             result = directory.ACTIONS[action](db, at, raw, self.journal)
             lifecycle.reap(db, at, self.journal)
             return result
+        if action in workers.ACTIONS:
+            result = workers.ACTIONS[action](db, at, raw, self.journal)
+            lifecycle.reap(db, at, self.journal)
+            return result
         if action == "replace-peer":
             result = renewal.exchange(db, at, raw, self.journal)
             lifecycle.reap(db, at, self.journal)
@@ -123,6 +147,8 @@ class Gateway:
             return renewal.directory_page(db, raw)
         if action == "credential-history":
             return renewal.history(db, raw)
+        if action == "worker-list":
+            return workers.listing(db, raw)
         if action == "verify-receipt":
             return receipt.verify(db, raw, self.journal)
         if action == "trace-job":

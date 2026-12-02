@@ -77,6 +77,11 @@ def trace(db, raw):
     receipt = db.execute("SELECT nonce,issued,until,fingerprint FROM tickets WHERE nonce=?", (job["ticket"],)).fetchone()
     alerts = db.execute("SELECT ordinal,reason,opened,assigned,resolved FROM alerts WHERE job=? ORDER BY ordinal",
                         (job["number"],)).fetchall()
+    holders = []
+    for attempt in attempts:
+        info = db.execute("SELECT org,kind,active FROM workers WHERE code=?", (attempt["worker"],)).fetchone()
+        holders.append(dict(attempt) | ({"org": info["org"], "kind": info["kind"],
+                                         "active": bool(info["active"])} if info else {"kind": "local-label"}))
     return {"job": broker.public(job), "input_hash": job["args_hash"], "ticket": dict(receipt),
-            "attempts": [dict(row) for row in attempts], "alerts": [dict(row) for row in alerts],
+            "attempts": holders, "alerts": [dict(row) for row in alerts],
             "events": [dict(row) | {"facts": json_value(row["facts"])} for row in operations]}

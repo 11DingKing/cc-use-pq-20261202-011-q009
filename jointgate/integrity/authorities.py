@@ -163,3 +163,49 @@ def replacements(db, events):
     for subject, parts in events.items():
         if "peer-replaced" in parts and subject not in indexed:
             yield issue("replacement", subject, "missing_record")
+
+
+def worker_registry(db, events):
+    for row in db.execute("SELECT * FROM workers ORDER BY code"):
+        code = row["code"]
+        parts = events.get(code, {})
+        enrolled = exactly(parts, "worker-enrolled", "operator")
+        expected = {"org": row["org"], "kind": row["kind"],
+                    "benches": [item["bench"] for item in db.execute(
+                        "SELECT bench FROM worker_benches WHERE worker=? ORDER BY bench", (code,))]}
+        if row["fingerprint"] is not None:
+            expected["cert"] = row["fingerprint"]
+        if not enrolled or enrolled["at"] != row["enrolled"] or enrolled["facts"] != expected:
+            yield issue("worker", code, "enrollment")
+        if row["active"] not in (0, 1) or (bool(row["active"]) != (row["disabled"] is None)):
+            yield issue("worker", code, "active")
+        disabled = exactly(parts, "worker-disabled", "operator")
+        if (row["disabled"] is not None) != bool(disabled) or (disabled and disabled["at"] != row["disabled"]):
+            yield issue("worker", code, "closure")
+        if row["kind"] == "entrusted":
+            if not row["fingerprint"]:
+                yield issue("worker", code, "certificate")
+            elif db.execute("SELECT 1 FROM peers WHERE fingerprint=?", (row["fingerprint"],)).fetchone():
+                yield issue("worker", code, "certificate_boundary")
+        elif row["fingerprint"] is not None:
+            yield issue("worker", code, "kind")
+        org = db.execute("SELECT active FROM orgs WHERE code=?", (row["org"],)).fetchone()
+        if org is None:
+            yield issue("worker", code, "org")
+            continue
+        scopes = db.execute(
+            """SELECT wb.*,b.org AS bench_org,b.active AS bench_active FROM worker_benches wb
+               JOIN benches b ON b.code=wb.bench WHERE wb.worker=? ORDER BY wb.bench""", (code,)).fetchall()
+        changes = parts.get("worker-scope-changed", ())
+        latest = changes[-1] if changes else None
+        current = [item["bench"] for item in scopes]
+        if latest is not None:
+            if latest["facts"]["after"] != current or latest["facts"]["before"] != (
+                changes[-2]["facts"]["after"] if len(changes) > 1 else enrolled["facts"]["benches"]
+            ):
+                yield issue("worker", code, "scope_evidence")
+        for item in scopes:
+            if item["bench_org"] != row["org"]:
+                yield issue("worker", code, "scope_org")
+            if not item["bench_active"] or not item["since"] >= row["enrolled"]:
+                yield issue("worker", code, "scope_bench")

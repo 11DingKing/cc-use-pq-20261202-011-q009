@@ -8,7 +8,7 @@ import stat
 
 from .values import refuse, stamp
 
-SCHEMA_VERSION = 4601
+SCHEMA_VERSION = 4701
 SCHEMA = (
     """CREATE TABLE meta(name TEXT PRIMARY KEY, value INTEGER NOT NULL);
        INSERT INTO meta VALUES('clock',0);""",
@@ -30,6 +30,18 @@ SCHEMA = (
        title TEXT NOT NULL, parallel INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1,
        enrolled INTEGER NOT NULL, disabled INTEGER
     );""",
+    """CREATE TABLE workers(
+       code TEXT PRIMARY KEY, org TEXT NOT NULL REFERENCES orgs(code), kind TEXT NOT NULL,
+       fingerprint TEXT UNIQUE, enrolled INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1,
+       disabled INTEGER, CHECK(kind IN ('local','entrusted')),
+       CHECK((kind='entrusted') = (fingerprint IS NOT NULL))
+    );""",
+    """CREATE TABLE worker_benches(
+       worker TEXT NOT NULL REFERENCES workers(code), bench TEXT NOT NULL REFERENCES benches(code),
+       since INTEGER NOT NULL, PRIMARY KEY(worker,bench)
+    );""",
+    """CREATE INDEX workers_org ON workers(org,active);
+       CREATE INDEX worker_benches_bench ON worker_benches(bench);""",
     """CREATE TABLE slots(
        code TEXT PRIMARY KEY, bench TEXT NOT NULL REFERENCES benches(code), starts INTEGER NOT NULL,
        ends INTEGER NOT NULL, operations BLOB NOT NULL, limits BLOB NOT NULL, quota INTEGER NOT NULL,
@@ -80,6 +92,11 @@ SCHEMA = (
        peer TEXT NOT NULL REFERENCES peers(code), reference TEXT NOT NULL,
        incoming TEXT NOT NULL, result BLOB NOT NULL, submitted INTEGER NOT NULL,
        PRIMARY KEY(peer,reference)
+    );""",
+    """CREATE TABLE worker_idempotence(
+       worker TEXT NOT NULL REFERENCES workers(code), reference TEXT NOT NULL,
+       incoming TEXT NOT NULL, result BLOB NOT NULL, submitted INTEGER NOT NULL,
+       PRIMARY KEY(worker,reference)
     );""",
     """CREATE INDEX window_time ON slots(bench,starts,ends);
        CREATE INDEX grant_peer ON requests(peer,code);
